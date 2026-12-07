@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- BioVault v1.0 — fingerprint-locked, KeyStore-encrypted private vault.
+     The vault file is AES-256-GCM ciphertext; its key lives in the
+     Android KeyStore and refuses every use until the owner
+     authenticates. No INTERNET permission: nothing leaves the phone. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.bainamigo.biovault"
+    android:versionCode="3"
+    android:versionName="1.2">
+
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+    <uses-permission android:name="android.permission.USE_FINGERPRINT" />
+
+    <uses-feature android:name="android.hardware.fingerprint" android:required="false" />
+    <uses-feature android:name="android.hardware.biometrics.face" android:required="false" />
+
+    <application
+        android:label="BioVault"
+        android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

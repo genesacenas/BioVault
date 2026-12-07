@@ -1,0 +1,51 @@
+name: Release APK
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v4
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Android SDK packages
+        uses: android-actions/setup-android@v3
+
+      - name: Install platform and build-tools
+        run: sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Restore signing key
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then
+            echo "KEYSTORE_B64 secret is missing."
+            echo "Refusing to publish: a release signed by a fresh key"
+            echo "could not update the installed app in place."
+            exit 1
+          fi
+          echo "$KEYSTORE_B64" | base64 -d > "$HOME/debug.keystore"
+          echo "Signing key restored from the KEYSTORE_B64 secret."
+
+      - name: Build
+        run: bash build.sh
+
+      - name: Name the APK by its tag
+        run: cp BioVault.apk "biovault-${{ github.ref_name }}.apk"
+
+      - name: Publish the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: biovault-${{ github.ref_name }}.apk
