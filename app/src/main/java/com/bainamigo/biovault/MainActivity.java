@@ -3,9 +3,11 @@ package com.bainamigo.biovault;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.KeyguardManager;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
@@ -27,16 +29,28 @@ import org.json.JSONObject;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyStore;
+import java.security.SecureRandom;
+import java.text.SimpleDateFormat;
+import java.util.Arrays;
+import java.util.Date;
+import java.util.Locale;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Executor;
 
+import javax.crypto.BadPaddingException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
+import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.GCMParameterSpec;
+import javax.crypto.spec.PBEKeySpec;
+import javax.crypto.spec.SecretKeySpec;
 
 /**
  * BioVault — a fingerprint-locked private vault.
@@ -52,6 +66,11 @@ import javax.crypto.spec.GCMParameterSpec;
  * prompt cannot release a biometric-bound key (platform rule), so the
  * finger is the only key. (Rebuilding the key to also accept device
  * credential is a key-spec choice, possible in a future version.)
+ *
+ * v1.3 — encrypted backup. EXPORT writes a .bvbak file sealed with a
+ * password of your choosing (PBKDF2-HMAC-SHA512 -> AES-256-GCM), so it
+ * can be restored after an uninstall or on a new phone, where the
+ * KeyStore key no longer exists. RESTORE reads it back.
  *
  * Plain labeled buttons, everything on the surface, destructive
  * actions ask first. No INTERNET permission: nothing leaves the phone.
@@ -109,6 +128,10 @@ public class MainActivity extends Activity {
         lockStatus = new TextView(this);
         lockStatus.setPadding(0, dp(10), 0, 0);
         lockedView.addView(lockStatus);
+        Button restoreLockedBtn = new Button(this);
+        restoreLockedBtn.setText("RESTORE FROM BACKUP");
+        restoreLockedBtn.setOnClickListener(v -> startRestore());
+        lockedView.addView(restoreLockedBtn);
         Button resetBtn = new Button(this);
         resetBtn.setText("RESET VAULT (deletes everything)");
         resetBtn.setOnClickListener(v -> confirmReset());
@@ -147,6 +170,14 @@ public class MainActivity extends Activity {
         row.addView(saveBtn, new LinearLayout.LayoutParams(0, -2, 1f));
         row.addView(lockBtn, new LinearLayout.LayoutParams(0, -2, 1f));
         vaultView.addView(row);
+        LinearLayout row2 = new LinearLayout(this);
+        Button exportBtn = new Button(this); exportBtn.setText("EXPORT BACKUP");
+        exportBtn.setOnClickListener(v -> startExport());
+        Button restoreBtn = new Button(this); restoreBtn.setText("RESTORE");
+        restoreBtn.setOnClickListener(v -> startRestore());
+        row2.addView(exportBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+        row2.addView(restoreBtn, new LinearLayout.LayoutParams(0, -2, 1f));
+        vaultView.addView(row2);
         root.addView(vaultView);
 
         TextView footer = new TextView(this);
@@ -400,7 +431,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onUserLeaveHint() {
         super.onUserLeaveHint();
-        if (unlocked) lock("Auto-locked — you left the app.");
+        if (unlocked && !externalLaunch) lock("Auto-locked — you left the app.");
     }
 
     private void confirmReset() {
@@ -432,15 +463,308 @@ public class MainActivity extends Activity {
         }
     }
 
+
+    // ================= encrypted backup (v1.3) =================
+    //
+    // File layout (.bvbak):
+    //   "BVBK1" | iterations (4 bytes) | salt (16) | iv (12) | ciphertext+tag
+    // Key = PBKDF2-HMAC-SHA512(password, salt, iterations) -> 256 bits.
+    // Cipher = AES-256-GCM; the header (magic+iterations+salt) is bound in
+    // as authenticated data, so tampering with it fails the tag check.
+    // The password never touches disk and is wiped from memory after use.
+
+    private static final byte[] BK_MAGIC = "BVBK1".getBytes(StandardCharsets.US_ASCII);
+    private static final int BK_ITER = 210000;
+    private static final int BK_HEADER = 5 + 4 + 16;
+    private static final int BK_MAX_BYTES = 8 * 1024 * 1024;
+    private static final int REQ_EXPORT = 101, REQ_RESTORE = 102;
+
+    private byte[] pendingBackup;
+    private boolean externalLaunch = false;
+
+    private TextView statusNow() { return unlocked ? vaultStatus : lockStatus; }
+
+    private char[] readPassword(EditText et) {
+        char[] pw = new char[et.length()];
+        et.getText().getChars(0, pw.length, pw, 0);
+        return pw;
+    }
+
+    private SecretKeySpec deriveBackupKey(char[] pw, byte[] salt, int iter) throws Exception {
+        PBEKeySpec spec = new PBEKeySpec(pw, salt, iter, 256);
+        try {
+            byte[] k = SecretKeyFactory.getInstance("PBKDF2withHmacSHA512")
+                    .generateSecret(spec).getEncoded();
+            return new SecretKeySpec(k, "AES");
+        } finally {
+            spec.clearPassword();
+        }
+    }
+
+    private byte[] buildBackup(char[] pw, String json) throws Exception {
+        SecureRandom rnd = new SecureRandom();
+        byte[] salt = new byte[16];
+        byte[] iv = new byte[12];
+        rnd.nextBytes(salt);
+        rnd.nextBytes(iv);
+        byte[] header = new byte[BK_HEADER];
+        System.arraycopy(BK_MAGIC, 0, header, 0, BK_MAGIC.length);
+        ByteBuffer.wrap(header, BK_MAGIC.length, 4).putInt(BK_ITER);
+        System.arraycopy(salt, 0, header, BK_MAGIC.length + 4, 16);
+        Cipher c = Cipher.getInstance(TRANSFORM);
+        c.init(Cipher.ENCRYPT_MODE, deriveBackupKey(pw, salt, BK_ITER),
+                new GCMParameterSpec(128, iv));
+        c.updateAAD(header);
+        byte[] ct = c.doFinal(json.getBytes(StandardCharsets.UTF_8));
+        byte[] file = new byte[header.length + iv.length + ct.length];
+        System.arraycopy(header, 0, file, 0, header.length);
+        System.arraycopy(iv, 0, file, header.length, iv.length);
+        System.arraycopy(ct, 0, file, header.length + iv.length, ct.length);
+        return file;
+    }
+
+    /** Returns the plaintext JSON; throws BadPaddingException on a wrong password. */
+    private String openBackup(char[] pw, byte[] file) throws Exception {
+        if (file.length < BK_HEADER + 12 + 16
+                || !Arrays.equals(Arrays.copyOf(file, BK_MAGIC.length), BK_MAGIC)) {
+            throw new IllegalArgumentException("not a BioVault backup file");
+        }
+        int iter = ByteBuffer.wrap(file, BK_MAGIC.length, 4).getInt();
+        if (iter < 100000 || iter > 2000000) {
+            throw new IllegalArgumentException("backup header is damaged");
+        }
+        byte[] header = Arrays.copyOf(file, BK_HEADER);
+        byte[] salt = Arrays.copyOfRange(file, BK_MAGIC.length + 4, BK_HEADER);
+        byte[] iv = Arrays.copyOfRange(file, BK_HEADER, BK_HEADER + 12);
+        byte[] ct = Arrays.copyOfRange(file, BK_HEADER + 12, file.length);
+        Cipher c = Cipher.getInstance(TRANSFORM);
+        c.init(Cipher.DECRYPT_MODE, deriveBackupKey(pw, salt, iter),
+                new GCMParameterSpec(128, iv));
+        c.updateAAD(header);
+        return new String(c.doFinal(ct), StandardCharsets.UTF_8);
+    }
+
+    private void launchPicker(Intent i, int req) {
+        externalLaunch = true;                       // our own picker must not auto-lock us
+        i.addFlags(Intent.FLAG_ACTIVITY_NO_USER_ACTION);
+        startActivityForResult(i, req);
+    }
+
+    // ---- export ----
+
+    private void startExport() {
+        if (!unlocked) return;
+        authOnly("Export backup",
+                "Prove it's you before a copy of your secrets leaves the vault",
+                vaultStatus, this::askExportPassword);
+    }
+
+    private void askExportPassword() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), 0);
+        TextView warn = new TextView(this);
+        warn.setText("Choose a backup password (8+ characters). It is the ONLY key to the "
+                + "backup file — there is no recovery if you forget it.");
+        EditText pw1 = new EditText(this);
+        pw1.setHint("Backup password");
+        pw1.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        EditText pw2 = new EditText(this);
+        pw2.setHint("Repeat password");
+        pw2.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(warn);
+        box.addView(pw1);
+        box.addView(pw2);
+        new AlertDialog.Builder(this)
+            .setTitle("Encrypt the backup")
+            .setView(box)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Export", (d, w) -> {
+                char[] a = readPassword(pw1), b = readPassword(pw2);
+                boolean same = Arrays.equals(a, b);
+                Arrays.fill(b, '\0');
+                if (a.length < 8 || !same) {
+                    Arrays.fill(a, '\0');
+                    vaultStatus.setText(a.length < 8 && same
+                            ? "Password too short — nothing exported."
+                            : "Passwords did not match — nothing exported.");
+                    return;
+                }
+                runExport(a);
+            })
+            .show();
+    }
+
+    private void runExport(char[] pw) {
+        final String json;
+        try { json = serializeEntries(); }
+        catch (Exception e) {
+            Arrays.fill(pw, '\0');
+            vaultStatus.setText("Export failed: " + e.getMessage());
+            return;
+        }
+        vaultStatus.setText("Encrypting backup… a few seconds.");
+        new Thread(() -> {
+            try {
+                byte[] file = buildBackup(pw, json);
+                runOnUiThread(() -> {
+                    pendingBackup = file;
+                    Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("application/octet-stream");
+                    i.putExtra(Intent.EXTRA_TITLE, "BioVault-backup-"
+                            + new SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new Date())
+                            + ".bvbak");
+                    launchPicker(i, REQ_EXPORT);
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> vaultStatus.setText("Export failed: "
+                        + e.getClass().getSimpleName() + " — " + e.getMessage()));
+            } finally {
+                Arrays.fill(pw, '\0');
+            }
+        }).start();
+    }
+
+    // ---- restore ----
+
+    private void startRestore() {
+        if (!unlocked && new File(getFilesDir(), VAULT_FILE).exists()) {
+            lockStatus.setText("A vault already exists on this phone. Unlock it and use "
+                    + "RESTORE inside (it merges), or RESET VAULT first to start clean.");
+            return;
+        }
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        launchPicker(i, REQ_RESTORE);
+    }
+
+    private void askRestorePassword(byte[] file) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), 0);
+        EditText pw = new EditText(this);
+        pw.setHint("Backup password");
+        pw.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        box.addView(pw);
+        TextView st = statusNow();
+        new AlertDialog.Builder(this)
+            .setTitle("Open the backup")
+            .setView(box)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Restore", (d, w) -> {
+                char[] p = readPassword(pw);
+                st.setText("Opening backup… a few seconds.");
+                new Thread(() -> {
+                    try {
+                        List<Entry> list = parseList(openBackup(p, file));
+                        runOnUiThread(() -> applyRestore(list));
+                    } catch (BadPaddingException e) {
+                        runOnUiThread(() -> st.setText(
+                                "Wrong password, or the file was changed — nothing restored."));
+                    } catch (IllegalArgumentException e) {
+                        runOnUiThread(() -> st.setText("Not restored: " + e.getMessage() + "."));
+                    } catch (Exception e) {
+                        runOnUiThread(() -> st.setText("Restore failed: "
+                                + e.getClass().getSimpleName() + " — " + e.getMessage()));
+                    } finally {
+                        Arrays.fill(p, '\0');
+                    }
+                }).start();
+            })
+            .show();
+    }
+
+    private void applyRestore(List<Entry> incoming) {
+        if (unlocked) {
+            // Merge: skip exact duplicates (same title AND secret), keep the rest.
+            int added = 0;
+            for (Entry n : incoming) {
+                boolean dup = false;
+                for (Entry e : entries) {
+                    if (e.title.equals(n.title) && e.secret.equals(n.secret)) { dup = true; break; }
+                }
+                if (!dup) { entries.add(n); added++; }
+            }
+            refreshList();
+            vaultStatus.setText("Backup opened: " + added + " added, "
+                    + (incoming.size() - added) + " duplicates skipped — sealing…");
+            save("Authenticate to seal the restored entries");
+            return;
+        }
+        // No vault on this phone yet: create one, owned by THIS phone's fingerprint.
+        try {
+            Cipher c = encryptCipher();
+            withAuthedCipher(c, "Create your vault",
+                    "Your fingerprint becomes the key for the restored entries",
+                    lockStatus, authed -> {
+                        entries.clear();
+                        entries.addAll(incoming);
+                        sealAndWrite(authed, serializeEntries().getBytes(StandardCharsets.UTF_8),
+                                lockStatus, "Restored and sealed.");
+                        showVault("Restored — " + entries.size() + " "
+                                + (entries.size() == 1 ? "entry." : "entries."));
+                    });
+        } catch (Exception e) {
+            lockStatus.setText("Restore failed: " + e.getClass().getSimpleName()
+                    + " — " + e.getMessage());
+        }
+    }
+
+    @Override protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (req != REQ_EXPORT && req != REQ_RESTORE) return;
+        externalLaunch = false;
+        TextView st = statusNow();
+        if (res != RESULT_OK || data == null || data.getData() == null) {
+            if (pendingBackup != null) { Arrays.fill(pendingBackup, (byte) 0); pendingBackup = null; }
+            st.setText("Cancelled — nothing written or read.");
+            return;
+        }
+        Uri uri = data.getData();
+        if (req == REQ_EXPORT) {
+            try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                out.write(pendingBackup);
+                st.setText("Backup saved (" + pendingBackup.length + " bytes). Keep the file "
+                        + "AND the password — you need both.");
+            } catch (Exception e) {
+                st.setText("Could not write the backup: " + e.getClass().getSimpleName()
+                        + " — " + e.getMessage());
+            } finally {
+                if (pendingBackup != null) { Arrays.fill(pendingBackup, (byte) 0); pendingBackup = null; }
+            }
+        } else {
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+                byte[] chunk = new byte[8192];
+                int n;
+                while ((n = in.read(chunk)) > 0) {
+                    buf.write(chunk, 0, n);
+                    if (buf.size() > BK_MAX_BYTES) throw new IllegalArgumentException("file is too large to be a backup");
+                }
+                askRestorePassword(buf.toByteArray());
+            } catch (Exception e) {
+                st.setText("Could not read that file: " + e.getMessage());
+            }
+        }
+    }
+
     // ================= entries =================
 
-    private void parseEntries(String json) throws Exception {
-        entries.clear();
+    private List<Entry> parseList(String json) throws Exception {
+        List<Entry> out = new ArrayList<>();
         JSONArray arr = new JSONArray(json);
         for (int i = 0; i < arr.length(); i++) {
             JSONObject o = arr.getJSONObject(i);
-            entries.add(new Entry(o.optString("t"), o.optString("s"), o.optLong("u")));
+            out.add(new Entry(o.optString("t"), o.optString("s"), o.optLong("u")));
         }
+        return out;
+    }
+
+    private void parseEntries(String json) throws Exception {
+        entries.clear();
+        entries.addAll(parseList(json));
     }
 
     private String serializeEntries() throws Exception {
